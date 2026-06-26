@@ -14,3 +14,13 @@
 - Demonstrate the pre-migration code path if direct `nvshmem4py` is available after the PyTorch build.
 - Replace direct `nvshmem4py` usage in the main stationary paths with PyTorch Symmetric Memory.
 - Decide what to do with legacy NVSHMEM-only examples/tests after the main path is migrated.
+
+## Implementation notes
+
+- Replaced the main stationary-path direct `nvshmem4py` imports with PyTorch Symmetric Memory APIs.
+- `dtensor_scratch.py` now allocates scratch with `torch.distributed._symmetric_memory.empty`.
+- `dtensor_utils.py` now rendezvous DTensor local tensors through PyTorch Symmetric Memory and obtains peer views with `hdl.get_buffer(...)`.
+- Remote tile fetches now use CUDA tensor `copy_` from Symmetric Memory peer views.
+- Remote accumulation now uses the existing Triton atomic-add kernel against Symmetric Memory peer views.
+- Example and benchmark entry points now require `TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1` instead of `TORCH_DTENSOR_USE_NVSHMEM=1`.
+- PyTorch source has not been modified so far.

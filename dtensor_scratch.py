@@ -2,13 +2,12 @@ import math
 from typing import Tuple
 
 import torch
-import nvshmem.core as nvshmem
-from cuda.core.experimental._memory import Buffer
+import torch.distributed._symmetric_memory as symm_mem
 
 
-class NvshmemHeap:
+class SymmetricMemoryHeap:
     """
-    Simple bump allocator backed by a single NVSHMEM tensor.
+    Simple bump allocator backed by a single Symmetric Memory tensor.
     """
 
     def __init__(self, capacity_elements: int, dtype: torch.dtype) -> None:
@@ -16,9 +15,8 @@ class NvshmemHeap:
             raise ValueError("capacity_elements must be positive")
         self._dtype = dtype
         self._capacity = capacity_elements
-        self._buffer = nvshmem.tensor((capacity_elements,), dtype=dtype)
-        self._base_ptr = int(self._buffer.data_ptr())
-        self._element_size = torch.tensor([], dtype=dtype).element_size()
+        device = torch.device("cuda", torch.cuda.current_device())
+        self._buffer = symm_mem.empty(capacity_elements, dtype=dtype, device=device)
         self._heap_ptr = 0
 
     @property
@@ -39,15 +37,15 @@ class NvshmemHeap:
             end = numel
         if end > self._capacity:
             raise RuntimeError(
-                f"NvshmemHeap exhausted: requested={numel} elements, "
+                f"SymmetricMemoryHeap exhausted: requested={numel} elements, "
                 f"capacity={self._capacity} elements"
             )
         view = self._buffer[self._heap_ptr:end].view(shape)
-        byte_offset = self._heap_ptr * self._element_size
-        byte_size = numel * self._element_size
-        view._nvshmem_buf = Buffer.from_handle(self._base_ptr + byte_offset, byte_size)
         self._heap_ptr = end
         return view
 
     def close(self) -> None:
-        nvshmem.free_tensor(self._buffer)
+        self._buffer = None
+
+
+NvshmemHeap = SymmetricMemoryHeap
