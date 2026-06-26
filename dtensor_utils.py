@@ -1,13 +1,11 @@
 import torch
 import torch.distributed as dist
-import nvshmem.core as nvshmem
-from cuda.core.experimental import Device
-from cuda.core.experimental._stream import Stream
+import torch.distributed._symmetric_memory as symm_mem
 
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import Partial, Replicate, Shard
 import accumulate_kernels
-from dtensor_scratch import NvshmemHeap
+from dtensor_scratch import SymmetricMemoryHeap
 from tile_bounds import Slice1D, Slice2D, overlapping_tiles, tile_bounds
 from stationary_b_plan import (
     build_stationary_b_ops,
@@ -27,32 +25,42 @@ from stationary_c_plan import (
     format_plan,
 )
 
-_tile_heap: NvshmemHeap | None = None
+_tile_heap: SymmetricMemoryHeap | None = None
 _tile_heap_dtype: torch.dtype | None = None
 _tile_heap_device: torch.device | None = None
-_get_tile_async_raw_nvshmem_stream: Stream | None = None
-_peer_tensor_cache: dict[tuple[int, int], torch.Tensor] = {}
+_get_tile_async_stream: torch.cuda.Stream | None = None
+_symm_handle_cache: dict[tuple[int, str], object] = {}
+_peer_tensor_cache: dict[tuple[int, int, tuple[int, int], torch.dtype, str], torch.Tensor] = {}
+_symm_backend_initialized = False
 
 
-def _free_peer_tensor_cache() -> None:
-    global _peer_tensor_cache
-    for peer in _peer_tensor_cache.values():
-        try:
-            nvshmem.free_tensor(peer)
-        except Exception:
-            pass
+def init_symmetric_memory_backend(backend: str = "NVSHMEM") -> None:
+    """
+    Select the PyTorch Symmetric Memory backend.
+
+    This does not initialize nvshmem4py. It only configures PyTorch's
+    Symmetric Memory allocator/communication backend.
+    """
+    global _symm_backend_initialized
+    if _symm_backend_initialized:
+        return
+    symm_mem.set_backend(backend)
+    _symm_backend_initialized = True
+
+
+def _clear_symmetric_caches() -> None:
     _peer_tensor_cache.clear()
+    _symm_handle_cache.clear()
 
 
-def _get_async_nvshmem_stream() -> Stream:
-    global _get_tile_async_raw_nvshmem_stream
-    if _get_tile_async_raw_nvshmem_stream is None:
-        device_id = torch.cuda.current_device()
-        _get_tile_async_raw_nvshmem_stream = Device(device_id).create_stream()
-    return _get_tile_async_raw_nvshmem_stream
+def _get_async_copy_stream() -> torch.cuda.Stream:
+    global _get_tile_async_stream
+    if _get_tile_async_stream is None:
+        _get_tile_async_stream = torch.cuda.Stream(device=torch.cuda.current_device())
+    return _get_tile_async_stream
 
 
-def _get_tile_heap(dt: DTensor) -> NvshmemHeap:
+def _get_tile_heap(dt: DTensor) -> SymmetricMemoryHeap:
     if _tile_heap is None:
         raise RuntimeError(
             "get_tile requires init_scratch(...) to be called collectively before use."
@@ -65,14 +73,53 @@ def _get_tile_heap(dt: DTensor) -> NvshmemHeap:
     return _tile_heap
 
 
+def _default_group_name() -> str:
+    if not dist.is_initialized():
+        raise RuntimeError("Symmetric Memory communication requires torch.distributed")
+    return dist.group.WORLD.group_name
+
+
+def _get_symm_handle(dt: DTensor):
+    init_symmetric_memory_backend()
+    local = dt.to_local()
+    group_name = _default_group_name()
+    cache_key = (int(local.untyped_storage().data_ptr()), group_name)
+    hdl = _symm_handle_cache.get(cache_key)
+    if hdl is None:
+        hdl = symm_mem.rendezvous(local, group=group_name)
+        _symm_handle_cache[cache_key] = hdl
+    return hdl, group_name
+
+
+def _get_symmetric_base_view(
+    dt: DTensor,
+    rank: int,
+    shape: tuple[int, int],
+) -> torch.Tensor:
+    hdl, group_name = _get_symm_handle(dt)
+    cache_key = (
+        int(dt.to_local().untyped_storage().data_ptr()),
+        int(rank),
+        shape,
+        dt.dtype,
+        group_name,
+    )
+    peer = _peer_tensor_cache.get(cache_key)
+    if peer is None:
+        peer = hdl.get_buffer(rank, shape, dt.dtype, storage_offset=0)
+        _peer_tensor_cache[cache_key] = peer
+    return peer
+
+
 def init_scratch(
     num_elements: int,
     dtype: torch.dtype,
 ) -> None:
     """
-    Allocate a simple NVSHMEM heap for temporary tiles (collective).
+    Allocate a simple Symmetric Memory heap for temporary tiles (collective).
     """
     global _tile_heap, _tile_heap_dtype, _tile_heap_device
+    init_symmetric_memory_backend()
     device = torch.device("cuda", torch.cuda.current_device())
     if (
         _tile_heap is None
@@ -82,7 +129,7 @@ def init_scratch(
     ):
         if _tile_heap is not None:
             _tile_heap.close()
-        _tile_heap = NvshmemHeap(num_elements, dtype)
+        _tile_heap = SymmetricMemoryHeap(num_elements, dtype)
         _tile_heap_dtype = dtype
         _tile_heap_device = device
     _tile_heap.reset()
@@ -90,14 +137,14 @@ def init_scratch(
 
 def free_get_tile_scratch(dt: DTensor | None = None) -> None:
     """
-    Free all temporary NVSHMEM-backed scratch state (collective).
+    Free all temporary Symmetric Memory-backed scratch state (collective).
 
     This includes:
       - get_tile scratch heap allocations
-      - cached peer mappings created via nvshmem.get_peer_tensor(...)
+      - cached Symmetric Memory rendezvous handles and peer views
     """
     global _tile_heap, _tile_heap_dtype, _tile_heap_device
-    _free_peer_tensor_cache()
+    _clear_symmetric_caches()
     if _tile_heap is None:
         return
     if dt is not None and (dt.dtype != _tile_heap_dtype or dt.device != _tile_heap_device):
@@ -112,7 +159,7 @@ def clear_peer_tensor_cache() -> None:
     """
     Backward-compatible alias for peer mapping cleanup.
     """
-    _free_peer_tensor_cache()
+    _clear_symmetric_caches()
 
 
 def grid_shape(dt: DTensor) -> tuple[int, int]:
@@ -331,7 +378,7 @@ def subtract_offset(region: Slice2D, offset: tuple[int, int]) -> Slice2D:
 
 def get_tile(dt: DTensor, coord: tuple[int, int], replica: int | None = None) -> torch.Tensor:
     """
-    Copy a (possibly remote) DTensor tile into a local NVSHMEM tensor.
+    Copy a (possibly remote) DTensor tile into a local Symmetric Memory tensor.
     Returns a view clipped to the precise tile shape for coord.
     """
     if dt.ndim != 2:
@@ -349,7 +396,7 @@ def get_tile(dt: DTensor, coord: tuple[int, int], replica: int | None = None) ->
     owner_rank = tile_rank(dt, coord, replica=replica)
     rank = dist.get_rank() if dist.is_initialized() else 0
 
-    # Fast path for local ownership: avoid scratch allocation and NVSHMEM get.
+    # Fast path for local ownership: avoid scratch allocation and remote copy.
     if owner_rank == rank:
         rows, cols = actual_shape
         local = dt.to_local()
@@ -357,10 +404,9 @@ def get_tile(dt: DTensor, coord: tuple[int, int], replica: int | None = None) ->
 
     heap = _get_tile_heap(dt)
     scratch = heap.alloc(max_shape)
-    src = dt.nvshmem_base().view(max_shape)
+    src = _get_symmetric_base_view(dt, owner_rank, max_shape)
     stream = torch.cuda.current_stream()
-    nvshmem.get(scratch._nvshmem_buf, src, remote_pe=owner_rank, stream=stream)
-    nvshmem.quiet(stream)
+    scratch.copy_(src)
     stream.synchronize()
     rows, cols = actual_shape
     return scratch[:rows, :cols]
@@ -397,14 +443,14 @@ class _TileFuture:
     def __init__(
         self,
         scratch: torch.Tensor | None,
-        nvshmem_stream: nvshmem.nvshmem_types.NvshmemStream | None,
+        copy_stream: torch.cuda.Stream | None,
         rows: int,
         cols: int,
         *,
         local_view: torch.Tensor | None = None,
     ) -> None:
         self._scratch = scratch
-        self._nvshmem_stream = nvshmem_stream
+        self._copy_stream = copy_stream
         self._rows = rows
         self._cols = cols
         self._local_view = local_view
@@ -412,10 +458,9 @@ class _TileFuture:
     def get(self) -> torch.Tensor:
         if self._local_view is not None:
             return self._local_view
-        if self._scratch is None or self._nvshmem_stream is None:
+        if self._scratch is None or self._copy_stream is None:
             raise RuntimeError("TileFuture has no pending transfer and no local view")
-        nvshmem.quiet(self._nvshmem_stream)
-        self._nvshmem_stream.sync()
+        torch.cuda.current_stream().wait_stream(self._copy_stream)
         view = self._scratch[: self._rows, : self._cols]
         view._scratch_owner = self._scratch
         return view
@@ -460,17 +505,19 @@ def get_tile_async(
     rank = dist.get_rank() if dist.is_initialized() else 0
 
     # Fast path for local ownership: return an immediate view and skip
-    # scratch allocation + NVSHMEM traffic.
+    # scratch allocation + remote copy.
     if owner_rank == rank:
         local = dt.to_local()
         return _TileFuture(None, None, rows, cols, local_view=local[:rows, :cols])
 
     heap = _get_tile_heap(dt)
     scratch = heap.alloc(max_shape)
-    nvshmem_stream = _get_async_nvshmem_stream()
-    src = dt.nvshmem_base().view(max_shape)
-    nvshmem.get(scratch._nvshmem_buf, src, remote_pe=owner_rank, stream=nvshmem_stream)
-    return _TileFuture(scratch, nvshmem_stream, rows, cols)
+    copy_stream = _get_async_copy_stream()
+    src = _get_symmetric_base_view(dt, owner_rank, max_shape)
+    copy_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(copy_stream):
+        scratch.copy_(src)
+    return _TileFuture(scratch, copy_stream, rows, cols)
 
 
 def accumulate_tile(
@@ -486,7 +533,7 @@ def accumulate_tile(
 
     This API is one-sided and non-collective:
       - local tile owner path updates local memory directly
-      - remote tile owner path maps peer memory with nvshmem.get_peer_tensor(...)
+      - remote tile owner path maps peer memory with Symmetric Memory
         and uses atomic add on that mapped pointer
     """
     if dt.ndim != 2:
@@ -532,29 +579,14 @@ def accumulate_tile(
     rank = dist.get_rank() if dist.is_initialized() else 0
 
     max_shape = tile_shape(dt)
-    raw_base = dt.nvshmem_base()
-    is_nvshmem_backed = bool(getattr(raw_base, "_nvshmem_alloc", False))
-    local_base = raw_base.view(max_shape)
-    if owner_rank == rank:
-        dst_base = local_base
-    else:
-        if not is_nvshmem_backed:
-            raise RuntimeError(
-                "accumulate_tile remote updates require NVSHMEM-backed DTensor storage "
-                "(set TORCH_DTENSOR_USE_NVSHMEM=1 before constructing DTensors)"
-            )
-        try:
-            cache_key = (int(local_base.data_ptr()), int(owner_rank))
-            dst_base = _peer_tensor_cache.get(cache_key)
-            if dst_base is None:
-                dst_base = nvshmem.get_peer_tensor(local_base, owner_rank)
-                _peer_tensor_cache[cache_key] = dst_base
-            dst_base = dst_base.view(max_shape)
-        except Exception as exc:
-            raise RuntimeError(
-                "accumulate_tile failed to map remote tile memory with "
-                "nvshmem.get_peer_tensor; this path requires single-node GPU P2P access"
-            ) from exc
+    try:
+        dst_base = _get_symmetric_base_view(dt, owner_rank, max_shape)
+    except Exception as exc:
+        raise RuntimeError(
+            "accumulate_tile failed to map tile memory with PyTorch Symmetric Memory; "
+            "set TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1 before constructing DTensors "
+            "and ensure the selected Symmetric Memory backend supports peer access"
+        ) from exc
 
     dst_view = dst_base[*slice_.as_slices()]
     if dst_view.shape != view.shape:

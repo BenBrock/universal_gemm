@@ -12,10 +12,8 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
-from cuda.core.experimental import Device
+import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed.tensor import DTensor, distribute_tensor
-
-import nvshmem.core as nvshmem
 
 THIS_DIR = pathlib.Path(__file__).resolve().parent
 PROJECT_DIR = THIS_DIR.parent
@@ -35,27 +33,6 @@ def _get_partitioning(partition: str, replication_factor: int):
     if partition == "block":
         return bench_util.two_dimensional_partitioning(replication_factor=replication_factor)
     raise ValueError(f"Unsupported partitioning: {partition}")
-
-
-def _init_nvshmem(rank: int, world_size: int, gpu_id: int) -> nvshmem.nvshmem_types.NvshmemStream:
-    local_rank = int(os.environ.get("LOCAL_RANK", gpu_id))
-    dev = Device(local_rank)
-    dev.set_current()
-
-    uid = nvshmem.get_unique_id(empty=(local_rank != 0))
-    uid_bytes = uid._data.view(np.uint8).copy()
-    uid_tensor = torch.from_numpy(uid_bytes).cuda()
-    dist.broadcast(uid_tensor, src=0)
-    dist.barrier()
-    uid._data[:] = uid_tensor.cpu().numpy().view(uid._data.dtype)
-    nvshmem.init(
-        device=dev,
-        uid=uid,
-        rank=local_rank,
-        nranks=world_size,
-        initializer_method="uid",
-    )
-    return nvshmem.NvshmemStream(torch.cuda.current_stream())
 
 
 def _sync_device() -> None:
@@ -91,7 +68,6 @@ def _execute_one_iteration(
     dt_a: DTensor,
     dt_b: DTensor,
     dt_c: DTensor | None,
-    nvshmem_stream: nvshmem.nvshmem_types.NvshmemStream | None,
 ) -> None:
     if method == "dtensor":
         dt_out = torch.matmul(dt_a, dt_b)
@@ -117,9 +93,8 @@ def _execute_one_iteration(
     else:
         raise ValueError(f"Unsupported method: {method}")
 
-    if nvshmem_stream is not None:
-        nvshmem.barrier_all(stream=nvshmem_stream)
     _sync_device()
+    dist.barrier()
 
 
 def run_worker(args: argparse.Namespace) -> None:
@@ -140,13 +115,14 @@ def run_worker(args: argparse.Namespace) -> None:
     torch.manual_seed(args.seed + rank)
 
     use_stationary = args.method in {"stationary_c", "stationary_b"}
-    if use_stationary and os.environ.get("TORCH_DTENSOR_USE_NVSHMEM", "0") != "1":
+    if use_stationary and os.environ.get("TORCH_DTENSOR_USE_SYMMETRIC_MEMORY", "0") != "1":
         raise RuntimeError(
-            "stationary methods require TORCH_DTENSOR_USE_NVSHMEM=1 "
+            "stationary methods require TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1 "
             "in the worker process environment"
         )
 
-    nvshmem_stream = _init_nvshmem(rank, world_size, gpu_id) if use_stationary else None
+    if use_stationary:
+        symm_mem.set_backend(os.environ.get("UNIVERSAL_GEMM_SYMM_MEM_BACKEND", "NVSHMEM"))
 
     dt_a = None
     dt_b = None
@@ -185,7 +161,6 @@ def run_worker(args: argparse.Namespace) -> None:
                 dt_a=dt_a,
                 dt_b=dt_b,
                 dt_c=dt_c,
-                nvshmem_stream=nvshmem_stream,
             )
             dist.barrier()
 
@@ -198,7 +173,6 @@ def run_worker(args: argparse.Namespace) -> None:
                 dt_a=dt_a,
                 dt_b=dt_b,
                 dt_c=dt_c,
-                nvshmem_stream=nvshmem_stream,
             )
             dist.barrier()
             t1 = time.perf_counter()
@@ -247,20 +221,7 @@ def run_worker(args: argparse.Namespace) -> None:
             try:
                 import dtensor_utils as dt
 
-                if dt_a is not None:
-                    nvshmem.free_tensor(dt_a.nvshmem_base())
-                if dt_b is not None:
-                    nvshmem.free_tensor(dt_b.nvshmem_base())
-                if dt_c is not None:
-                    nvshmem.free_tensor(dt_c.nvshmem_base())
                 dt.free_get_tile_scratch()
-            except Exception:
-                pass
-
-            try:
-                if nvshmem_stream is not None:
-                    nvshmem.barrier_all(stream=nvshmem_stream)
-                nvshmem.finalize()
             except Exception:
                 pass
 

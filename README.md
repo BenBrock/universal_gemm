@@ -2,7 +2,7 @@
 
 `universal_gemm` is a prototype workspace for experimenting with DTensor-based
 distributed GEMM variants, with a particular focus on one-sided / stationary
-algorithms backed by NVSHMEM.
+algorithms backed by PyTorch Symmetric Memory.
 
 At a high level, the repo contains:
 
@@ -14,10 +14,10 @@ At a high level, the repo contains:
 
 ## Core Files
 
-- `dtensor_utils.py`: DTensor/NVSHMEM helpers, tile access, execution helpers
+- `dtensor_utils.py`: DTensor/Symmetric Memory helpers, tile access, execution helpers
 - `stationary_b_plan.py`: Stationary-B plan construction and execution
 - `stationary_c_plan.py`: Stationary-C plan construction and execution
-- `dtensor_scratch.py`: NVSHMEM-backed scratch allocation
+- `dtensor_scratch.py`: Symmetric Memory-backed scratch allocation
 - `tile_bounds.py`: tile geometry helpers
 - `accumulate_kernels.py`: low-level accumulation helpers
 - `dtensor_profile.py`: lightweight profiling/reporting utilities
@@ -35,13 +35,14 @@ The stationary methods assume:
 
 - CUDA GPUs
 - NCCL process groups
-- NVSHMEM availability
+- PyTorch Symmetric Memory availability
 - DTensor local tensors backed by symmetric memory
 
 For direct stationary execution, set:
 
 ```bash
-export TORCH_DTENSOR_USE_NVSHMEM=1
+export TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1
+export UNIVERSAL_GEMM_SYMM_MEM_BACKEND=NVSHMEM
 ```
 
 The benchmark suite sets this automatically for stationary methods and leaves it

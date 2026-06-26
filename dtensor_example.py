@@ -6,33 +6,12 @@ import time
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed.tensor import distribute_tensor
 
 import benchmark.util
 import dtensor_utils as dt
 import dtensor_profile
-import nvshmem.core as nvshmem
-from cuda.core.experimental import Device
-
-def _init_nvshmem(rank: int, world_size: int, gpu_id: int) -> nvshmem.nvshmem_types.NvshmemStream:
-    local_rank = int(os.environ.get("LOCAL_RANK", gpu_id))
-    dev = Device(local_rank)
-    dev.set_current()
-
-    uid = nvshmem.get_unique_id(empty=(local_rank != 0))
-    uid_bytes = uid._data.view(np.uint8).copy()
-    uid_tensor = torch.from_numpy(uid_bytes).cuda()
-    dist.broadcast(uid_tensor, src=0)
-    dist.barrier()
-    uid._data[:] = uid_tensor.cpu().numpy().view(uid._data.dtype)
-    nvshmem.init(
-        device=dev,
-        uid=uid,
-        rank=local_rank,
-        nranks=world_size,
-        initializer_method="uid",
-    )
-    return nvshmem.NvshmemStream(torch.cuda.current_stream())
 
 def get_partitioning(partition: str, replication_factor: int):
     if partition == 'row':
@@ -79,8 +58,8 @@ def run_matmul_benchmark(
     # Init pytorch.dist
     dist.init_process_group(backend='nccl')
 
-    assert os.environ.get("TORCH_DTENSOR_USE_NVSHMEM", "0") == "1", (
-        "Expected TORCH_DTENSOR_USE_NVSHMEM=1 for this example."
+    assert os.environ.get("TORCH_DTENSOR_USE_SYMMETRIC_MEMORY", "0") == "1", (
+        "Expected TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1 for this example."
     )
 
     rank = dist.get_rank()
@@ -90,10 +69,9 @@ def run_matmul_benchmark(
     gpu_id = rank % num_gpus
     torch.cuda.set_device(gpu_id)
     device = torch.cuda.current_device()
+    symm_mem.set_backend(os.environ.get("UNIVERSAL_GEMM_SYMM_MEM_BACKEND", "NVSHMEM"))
 
     print(f'Rank {rank}/{world_size} running on GPU {gpu_id}/{num_gpus}')
-
-    stream = _init_nvshmem(rank, world_size, gpu_id)
 
     a_p = get_partitioning(a_partition, a_replication_factor)
     b_p = get_partitioning(b_partition, b_replication_factor)
@@ -121,8 +99,8 @@ def run_matmul_benchmark(
         dist.barrier()
         begin = time.time()
         _run_stationary_matmul(dt_a, dt_b, dt_c, stationary_method)
-        nvshmem.barrier_all(stream=stream)
         torch.cuda.current_stream().synchronize()
+        dist.barrier()
         end = time.time()
         duration = end - begin
 
@@ -162,23 +140,17 @@ def run_matmul_benchmark(
 
         print(f"Median speedup is {np.median(all_gflops) / np.median(reference_gflops)} over a single GPU.")
 
-    # Collective, ordered teardown to avoid finalizing NVSHMEM while peers still hold/use buffers.
+    # Collective, ordered teardown to avoid releasing state while peers still hold/use buffers.
     dist.barrier()
-    nvshmem.barrier_all(stream=stream)
     torch.cuda.current_stream().synchronize()
 
-    nvshmem.free_tensor(dt_a.nvshmem_base())
-    nvshmem.free_tensor(dt_b.nvshmem_base())
-    nvshmem.free_tensor(dt_c.nvshmem_base())
     dt.free_get_tile_scratch()
 
-    # Ensure all ranks complete frees before NVSHMEM finalize.
+    # Ensure all ranks complete cleanup before process-group teardown.
     dist.barrier()
-    nvshmem.barrier_all(stream=stream)
     torch.cuda.current_stream().synchronize()
 
     del full_c, dt_a, dt_b, dt_c
-    nvshmem.finalize()
     dist.destroy_process_group()
 
 def main() -> None:
