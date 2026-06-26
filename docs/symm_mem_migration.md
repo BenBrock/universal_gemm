@@ -83,3 +83,17 @@ Possible PyTorch changes if out-of-tree migration is insufficient:
 2. Run a small Symmetric Memory example under `torchrun` to verify backend availability and rendezvous.
 3. Run the current `universal_gemm` stationary example before migration if direct `nvshmem4py` is installed and usable.
 4. After migration, run a small `stationary_c` and `stationary_b` case with `TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1`.
+
+## Validation log
+
+Validated on 2026-06-26 in conda environment `pytorch-test` after building PyTorch from branch `dtensor-symm-mem-ua`.
+
+Successful checks:
+
+- `torch` editable import from `/docker-mount/pytorch` with CUDA 13.0 and 8 visible GPUs.
+- PyTorch Symmetric Memory reports NVSHMEM backend availability through PyTorch's API.
+- `symm_mem_example.py` 2-rank rendezvous smoke test.
+- `dtensor_example.py` 2-rank `stationary_c` and `stationary_b` 64x64x64 smoke tests with `TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1`.
+- Benchmark launcher/worker smoke run: 3/3 tiny cases succeeded.
+
+No in-tree PyTorch source changes were required for this migration.

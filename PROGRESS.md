@@ -25,3 +25,14 @@
 - Example and benchmark entry points now require `TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1` instead of `TORCH_DTENSOR_USE_NVSHMEM=1`.
 - Legacy standalone scripts (`nvshmem_example.py`, `nvshmem_init_only.py`, `get_tile_async_test.py`, `dtensor_async_test.py`) were ported away from direct `nvshmem4py` imports.
 - PyTorch source has not been modified so far.
+
+## Validation on 2026-06-26
+
+- First PyTorch build attempt used the wrong Python because `conda run -n pytorch-test bash -lc ...` let the login shell reset the environment to Python 3.13; it failed during ninja without a useful compiler diagnostic.
+- Retried with `conda run -n pytorch-test bash -c './build_pytorch.sh ...'`, which used `/docker-mount/.conda/envs/pytorch-test/bin/python` and completed successfully.
+- Verified `torch` imports from `/docker-mount/pytorch/torch/__init__.py`, reports CUDA 13.0, sees 8 GPUs, and reports Symmetric Memory NVSHMEM backend availability.
+- Ran `python -m py_compile` over the edited Python files successfully.
+- Ran `torchrun --standalone --nproc_per_node=2 ./symm_mem_example.py` successfully.
+- Ran `dtensor_example.py` with `stationary_c`, 2 ranks, row/row/row partitioning, 64x64x64, `TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1`; completed successfully with numerical close check.
+- Ran `dtensor_example.py` with `stationary_b`, same configuration; completed successfully with numerical close check.
+- Ran `benchmark/run_matmul_experiments.py` with 2 ranks and 3 tiny cases (`dtensor`, `stationary_c`, `stationary_b`); all 3 succeeded and wrote ignored results under `benchmark/results/matmul_suite_20260626_224030`.
