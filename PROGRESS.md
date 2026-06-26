@@ -23,4 +23,5 @@
 - Remote tile fetches now use CUDA tensor `copy_` from Symmetric Memory peer views.
 - Remote accumulation now uses the existing Triton atomic-add kernel against Symmetric Memory peer views.
 - Example and benchmark entry points now require `TORCH_DTENSOR_USE_SYMMETRIC_MEMORY=1` instead of `TORCH_DTENSOR_USE_NVSHMEM=1`.
+- Legacy standalone scripts (`nvshmem_example.py`, `nvshmem_init_only.py`, `get_tile_async_test.py`, `dtensor_async_test.py`) were ported away from direct `nvshmem4py` imports.
 - PyTorch source has not been modified so far.

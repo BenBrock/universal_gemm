@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 import os
-import time
-import numpy as np
-import nvshmem.core
-from cuda.core.experimental import Device
+import torch
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 
 
 def _env_int(name: str) -> int:
@@ -13,47 +12,20 @@ def _env_int(name: str) -> int:
     return int(val)
 
 
-def _uid_path() -> str:
-    return os.environ.get("NVSHMEM_UID_PATH", "/tmp/nvshmem_uid.bin")
-
-
 def main() -> None:
-    rank = _env_int("RANK")
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
     world_size = _env_int("WORLD_SIZE")
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
 
-    dev = Device(local_rank)
-    dev.set_current()
-
-    uid_path = _uid_path()
-    if rank == 0:
-        uid = nvshmem.core.get_unique_id(empty=False)
-        uid_bytes = uid._data.view(np.uint8).copy()
-        with open(uid_path, "wb") as f:
-            f.write(uid_bytes.tobytes())
-    else:
-        # Wait for UID file to appear
-        deadline = time.time() + 30.0
-        while not os.path.exists(uid_path):
-            if time.time() > deadline:
-                raise RuntimeError(f"Timed out waiting for UID file at {uid_path}")
-            time.sleep(0.05)
-        with open(uid_path, "rb") as f:
-            uid_bytes = np.frombuffer(f.read(), dtype=np.uint8)
-        uid = nvshmem.core.get_unique_id(empty=True)
-        uid._data[:] = uid_bytes.view(uid._data.dtype)
-
-    nvshmem.core.init(
-        device=dev,
-        uid=uid,
-        rank=local_rank,
-        nranks=world_size,
-        initializer_method="uid",
-    )
-
-    print(f"NVSHMEM initialized on rank {rank}/{world_size}")
-
-    nvshmem.core.finalize()
+    torch.cuda.set_device(local_rank)
+    device = torch.device(f"cuda:{local_rank}")
+    symm_mem.set_backend(os.environ.get("UNIVERSAL_GEMM_SYMM_MEM_BACKEND", "NVSHMEM"))
+    tensor = symm_mem.empty((1,), dtype=torch.float32, device=device)
+    hdl = symm_mem.rendezvous(tensor, group=dist.group.WORLD.group_name)
+    hdl.barrier(channel=0)
+    print(f"Symmetric Memory initialized on rank {rank}/{world_size}")
+    dist.destroy_process_group()
 
 
 if __name__ == "__main__":

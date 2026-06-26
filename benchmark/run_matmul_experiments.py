@@ -223,7 +223,6 @@ def _run_case(
         cmd.extend(["--theoretical-tflops", str(theoretical_tflops)])
 
     env = os.environ.copy()
-    env.pop("TORCH_DTENSOR_USE_NVSHMEM", None)
     env.pop("TORCH_DTENSOR_USE_SYMMETRIC_MEMORY", None)
     if method_case.method in {"stationary_c", "stationary_b"}:
         env["TORCH_DTENSOR_USE_SYMMETRIC_MEMORY"] = "1"
